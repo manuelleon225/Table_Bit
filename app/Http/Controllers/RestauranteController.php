@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\Reservas;
 use App\Models\Restaurante;
 use App\Models\User;
 use Illuminate\Http\Request;
@@ -97,6 +98,45 @@ class RestauranteController extends Controller
 
         return response()->json([
             'message' => 'Restaurante desactivado'
+        ]);
+    }
+
+    public function buscar(Request $request)
+    {
+
+        $query = Restaurante::query();
+
+        if ($request->nombre) {
+            $query->where('nombre', 'like', '%' . $request->nombre . '%');
+        }
+
+        if ($request->ciudad) {
+            $query->where('ciudad', 'like', '%' . $request->ciudad . '%');
+        }
+
+        if ($request->tipo_comida) {
+            $query->where('tipo_comida', 'like', '%' . $request->tipo_comida . '%');
+        }
+
+        $restaurantes = $query->where('estado', 'activo')->get();
+
+        return response()->json($restaurantes);
+    }
+
+    public function showPublic($id)
+    {
+        $restaurante = Restaurante::with(['mesas'])->findOrFail($id);
+
+        $fechaHoy = date('Y-m-d');
+
+        $reservas = Reservas::where('restaurante_id', $id)
+            ->where('fecha', $fechaHoy)
+            ->where('estado', '!=', 'cancelada')
+            ->get();
+
+        return response()->json([
+            'restaurante' => $restaurante,
+            'reservas_hoy' => $reservas
         ]);
     }
 }

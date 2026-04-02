@@ -45,3 +45,7 @@ Route::resource('usuarios', UsuarioController::class);
 
 Route::get('/calendario/restaurante/{id}', [ReservaController::class, 'calendarioRestaurante']);
 Route::get('/dashboard/restaurante/{id}', [ReservaController::class, 'dashboardRestaurante']);
+Route::get('/buscar-restaurantes', [RestauranteController::class, 'buscar']);
+Route::get('/restaurantes/{id}', [RestauranteController::class, 'showPublic']);
+Route::get('/mis-reservas', [ReservaController::class, 'misReservas']);
+Route::patch('/reservas/{id}/cancelar', [ReservaController::class, 'cancelar']);

@@ -310,4 +310,37 @@ class ReservaController extends Controller
             'ocupacion_porcentaje' => round($ocupacion, 2)
         ]);
     }
+
+    public function misReservas(Request $request)
+    {
+        $request->validate([
+            'cliente_id' => 'required|exists:usuarios,id'
+        ]);
+
+        $reservas = Reservas::with(['mesa', 'restaurante'])
+            ->where('cliente_id', $request->cliente_id)
+            ->orderBy('fecha', 'desc')
+            ->get();
+
+        return response()->json($reservas);
+    }
+
+    public function cancelar($id)
+    {
+        $reserva = Reservas::findOrFail($id);
+
+        if ($reserva->estado === 'cancelada') {
+            return response()->json([
+                'message' => 'La reserva ya está cancelada'
+            ], 400);
+        }
+
+        $reserva->estado = 'cancelada';
+        $reserva->save();
+
+        return response()->json([
+            'message' => 'Reserva cancelada correctamente',
+            'reserva' => $reserva
+        ]);
+    }
 }
