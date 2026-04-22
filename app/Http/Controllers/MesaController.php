@@ -90,7 +90,7 @@ class MesaController extends Controller
     public function destroy(string $id)
     {
         $mesa = Mesa::findOrFail($id);
-        $mesa->estado = 'inactivo';
+        $mesa->estado = 'inactiva';
         $mesa->save();
         return response()->json([
             'message' => 'Mesa desactivada'
