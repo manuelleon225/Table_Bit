@@ -6,8 +6,8 @@ use Illuminate\Http\Request;
 use App\Models\Reservas;
 use App\Models\Mesa;
 use App\Models\Restaurante;
-use App\Models\Usuario;
 use App\Services\ReservaService;
+use Illuminate\Support\Facades\DB;
 
 class ReservaController extends Controller
 {
@@ -18,95 +18,126 @@ class ReservaController extends Controller
         $this->reservaService = $reservaService;
     }
 
-    /**
-     * Display a listing of the resource.
-     */
-    public function index()
+    public function index(Request $request)
     {
-        $reservas = Reservas::with(['cliente', 'mesa', 'restaurante'])->get();
+        $query = Reservas::with(['cliente', 'mesa', 'restaurante']);
+
+        if ($request->has('restaurante_id')) {
+            $query->where('restaurante_id', $request->restaurante_id);
+        }
+
+        if ($request->has('estado')) {
+            $query->where('estado', $request->estado);
+        }
+
+        if ($request->has('fecha_inicio') && $request->has('fecha_fin')) {
+            $query->whereBetween('fecha', [$request->fecha_inicio, $request->fecha_fin]);
+        }
+
+        if ($request->has('fecha')) {
+            $query->where('fecha', $request->fecha);
+        }
+
+        $reservas = $query->orderBy('fecha', 'desc')
+            ->orderBy('hora', 'asc')
+            ->paginate($request->per_page ?? 20);
+
         return response()->json($reservas);
     }
 
-    /**
-     * Show the form for creating a new resource.
-     */
-    public function create()
-    {
-        //
-    }
-
-    /**
-     * Store a newly created resource in storage.
-     */
     public function store(Request $request)
     {
-        $request->validate([
-            'cliente_id' => 'required|exists:usuarios,id',
-            'restaurante_id' => 'required|exists:restaurantes,id',
-            'mesa_id' => 'required|exists:mesas,id',
-            'fecha' => 'required|date',
-            'hora' => 'required',
-            'duracion' => 'required|integer',
-            'cantidad_personas' => 'required|integer'
+        $validated = $request->validate([
+            'restaurante_id'    => 'required|exists:restaurantes,id',
+            'mesa_id'           => 'nullable|exists:mesas,id',
+            'fecha'             => 'required|date|after_or_equal:today',
+            'hora'              => 'required|date_format:H:i',
+            'duracion'          => 'nullable|integer|min:15|max:300',
+            'cantidad_personas' => 'required|integer|min:1|max:50',
+            'tipo_evento'       => 'nullable|string|max:100',
+            'notas'             => 'nullable|string|max:500',
         ]);
 
-        // Verificar disponibilidad
-        $reservaExistente = Reservas::where('mesa_id', $request->mesa_id)
-            ->where('fecha', $request->fecha)
-            ->where('hora', $request->hora)
-            ->where('estado', '!=', 'cancelada')
-            ->first();
+        $clienteId = $request->user()->id;
 
-        if ($reservaExistente) {
+        try {
+            $reserva = $this->reservaService->crearReserva(
+                $clienteId,
+                $validated['restaurante_id'],
+                $validated['fecha'],
+                $validated['hora'],
+                $validated['cantidad_personas'],
+                $validated['mesa_id'] ?? null,
+                $validated['duracion'] ?? null,
+                $validated['tipo_evento'] ?? null,
+                $validated['notas'] ?? null
+            );
+
             return response()->json([
-                'message' => 'La mesa ya está reservada para esa fecha y hora'
+                'message' => 'Reserva confirmada automáticamente',
+                'reserva' => $reserva
+            ], 201);
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => $e->getMessage()
             ], 400);
         }
-
-        // Crear reserva
-        $reserva = Reservas::create([
-            'cliente_id' => $request->cliente_id,
-            'restaurante_id' => $request->restaurante_id,
-            'mesa_id' => $request->mesa_id,
-            'fecha' => $request->fecha,
-            'hora' => $request->hora,
-            'duracion' => $request->duracion,
-            'cantidad_personas' => $request->cantidad_personas,
-            'tipo_evento' => $request->tipo_evento,
-            'notas' => $request->notas,
-            'estado' => 'pendiente_confirmacion'
-        ]);
-
-        return response()->json([
-            'message' => 'Reserva creada correctamente',
-            'reserva' => $reserva
-        ], 201);
     }
 
-    /**
-     * Display the specified resource.
-     */
-    public function show(string $id)
+    public function show($id)
     {
-        $reserva = Reservas::with(['cliente', 'mesa', 'restaurante'])->findOrFail($id);
+        $reserva = Reservas::with(['cliente', 'mesa', 'restaurante', 'resena'])->findOrFail($id);
         return response()->json($reserva);
     }
 
-    /**
-     * Show the form for editing the specified resource.
-     */
-    public function edit(string $id)
-    {
-        //
-    }
-
-    /**
-     * Update the specified resource in storage.
-     */
     public function update(Request $request, $id)
     {
         $reserva = Reservas::findOrFail($id);
-        $reserva->update($request->all());
+
+        $validated = $request->validate([
+            'fecha'             => 'sometimes|date|after_or_equal:today',
+            'hora'              => 'sometimes|date_format:H:i',
+            'duracion'          => 'sometimes|integer|min:15|max:300',
+            'cantidad_personas' => 'sometimes|integer|min:1|max:50',
+            'mesa_id'           => 'sometimes|exists:mesas,id',
+            'tipo_evento'       => 'nullable|string|max:100',
+            'notas'             => 'nullable|string|max:500',
+        ]);
+
+        if (isset($validated['fecha']) || isset($validated['hora']) || isset($validated['mesa_id'])) {
+            $checkFecha = $validated['fecha'] ?? $reserva->fecha;
+            $checkHora = $validated['hora'] ?? $reserva->hora;
+            $checkMesa = $validated['mesa_id'] ?? $reserva->mesa_id;
+            $checkDuracion = $validated['duracion'] ?? $reserva->duracion;
+
+            $conflicto = Reservas::where('mesa_id', $checkMesa)
+                ->where('fecha', $checkFecha)
+                ->where('id', '!=', $id)
+                ->whereNotIn('estado', ['cancelada', 'no_show'])
+                ->where(function ($query) use ($checkHora, $checkDuracion) {
+                    $horaFin = date('H:i', strtotime($checkHora) + ($checkDuracion * 60));
+                    $query->where('hora', '<', $horaFin)
+                          ->whereRaw("ADDTIME(hora, SEC_TO_TIME(duracion * 60)) > ?", [$checkHora]);
+                })
+                ->exists();
+
+            if ($conflicto) {
+                return response()->json([
+                    'message' => 'Existe un conflicto de horario con otra reserva'
+                ], 409);
+            }
+        }
+
+        if (isset($validated['hora']) && isset($validated['duracion'])) {
+            $validated['hora_fin'] = date('H:i:s', strtotime($validated['hora']) + ($validated['duracion'] * 60));
+        } elseif (isset($validated['hora'])) {
+            $duracion = $validated['duracion'] ?? $reserva->duracion;
+            $validated['hora_fin'] = date('H:i:s', strtotime($validated['hora']) + ($duracion * 60));
+        }
+
+        $reserva->update($validated);
+        $reserva->refresh();
+        $reserva->load(['cliente', 'mesa', 'restaurante']);
 
         return response()->json([
             'message' => 'Reserva actualizada',
@@ -114,212 +145,155 @@ class ReservaController extends Controller
         ]);
     }
 
-    /**
-     * Remove the specified resource from storage.
-     */
-    public function destroy(string $id)
+    public function destroy($id)
     {
-        $reserva = Reservas::findOrFail($id);
-
-        $reserva->estado = 'inactivo';
-        $reserva->save();
-
-        return response()->json([
-            'message' => 'Reserva cancelada'
-        ]);
+        try {
+            $reserva = $this->reservaService->cancelarReserva($id);
+            return response()->json([
+                'message' => 'Reserva cancelada',
+                'reserva' => $reserva
+            ]);
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => $e->getMessage()
+            ], 400);
+        }
     }
 
     public function disponibilidad(Request $request)
     {
-        $request->validate([
+        $validated = $request->validate([
             'restaurante_id' => 'required|exists:restaurantes,id',
-            'fecha' => 'required|date',
-            'hora' => 'required',
-            'duracion' => 'required|integer',
-            'personas' => 'required|integer'
+            'fecha'          => 'required|date|after_or_equal:today',
+            'hora'           => 'required|date_format:H:i',
+            'duracion'       => 'nullable|integer|min:15|max:300',
+            'personas'       => 'required|integer|min:1|max:50',
         ]);
 
-        $horaInicio = $request->hora;
-
-        $horaFin = date(
-            'H:i:s',
-            strtotime($horaInicio) + ($request->duracion * 60)
+        $resultado = $this->reservaService->verificarDisponibilidad(
+            $validated['restaurante_id'],
+            $validated['fecha'],
+            $validated['hora'],
+            $validated['personas'],
+            $validated['duracion'] ?? null
         );
 
-        // Buscar mesas del restaurante con capacidad suficiente
-        $mesas = Mesa::where('restaurante_id', $request->restaurante_id)
-            ->where('capacidad', '>=', $request->personas)
-            ->get();
-
-        $mesasDisponibles = [];
-
-        foreach ($mesas as $mesa) {
-
-            $reservaExistente = Reservas::where('mesa_id', $mesa->id)
-                ->where('fecha', $request->fecha)
-                ->where('estado', '!=', 'cancelada')
-                ->where(function ($query) use ($horaInicio, $horaFin) {
-
-                    $query->where('hora', '<', $horaFin)
-                        ->whereRaw(
-                            "ADDTIME(hora, SEC_TO_TIME(duracion*60)) > ?",
-                            [$horaInicio]
-                        );
-                })
-                ->exists();
-
-            if (!$reservaExistente) {
-                $mesasDisponibles[] = $mesa;
-            }
-        }
-
-        return response()->json([
-            'mesas_disponibles' => $mesasDisponibles
-        ]);
-    }
-
-    private function seleccionarMesaIdeal($mesas, $personas)
-    {
-        $mesaIdeal = null;
-        $diferenciaMinima = PHP_INT_MAX;
-
-        foreach ($mesas as $mesa) {
-
-            $diferencia = $mesa->capacidad - $personas;
-
-            if ($diferencia >= 0 && $diferencia < $diferenciaMinima) {
-                $diferenciaMinima = $diferencia;
-                $mesaIdeal = $mesa;
-            }
-        }
-
-        return $mesaIdeal;
+        return response()->json($resultado);
     }
 
     public function reservaAutomatica(Request $request)
     {
         $validated = $request->validate([
-            'cliente_id'        => 'required|exists:usuarios,id',
             'restaurante_id'    => 'required|exists:restaurantes,id',
-            'fecha'             => 'required|date',
+            'fecha'             => 'required|date|after_or_equal:today',
             'hora'              => 'required|date_format:H:i',
-            'duracion'          => 'required|integer|min:30',
-            'cantidad_personas' => 'required|integer|min:1',
+            'duracion'          => 'nullable|integer|min:15|max:300',
+            'cantidad_personas' => 'required|integer|min:1|max:50',
             'tipo_evento'       => 'nullable|string|max:100',
             'notas'             => 'nullable|string|max:500',
         ]);
 
-        // Llamada al servicio con todos los datos validados
-        $reserva = $this->reservaService->crearReservaAutomatica(
-            $validated['cliente_id'],
-            $validated['restaurante_id'],
-            $validated['fecha'],
-            $validated['hora'],
-            $validated['cantidad_personas'],
-            $validated['duracion']     ?? 120,          // valor por defecto si no viene
-            $validated['tipo_evento']  ?? null,
-            $validated['notas']        ?? null
-        );
+        $clienteId = $request->user()->id;
 
-        if (!$reserva) {
+        try {
+            $reserva = $this->reservaService->crearReserva(
+                $clienteId,
+                $validated['restaurante_id'],
+                $validated['fecha'],
+                $validated['hora'],
+                $validated['cantidad_personas'],
+                null,
+                $validated['duracion'] ?? null,
+                $validated['tipo_evento'] ?? null,
+                $validated['notas'] ?? null
+            );
+
             return response()->json([
-                'message' => 'No hay mesas disponibles para los datos solicitados'
+                'message' => 'Reserva confirmada automáticamente',
+                'reserva' => $reserva
+            ], 201);
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => $e->getMessage()
             ], 400);
         }
-
-        return response()->json([
-            'message' => 'Reserva creada automáticamente con éxito',
-            'reserva' => $reserva
-        ], 201);
     }
 
-
-    public function calendarioRestaurante(Request $request, $restaurante_id)
+    public function calendarioRestaurante(Request $request, $restauranteId)
     {
-        $request->validate([
-            'fecha' => 'required|date'
+        $validated = $request->validate([
+            'fecha_inicio' => 'required|date',
+            'fecha_fin'    => 'required|date|after_or_equal:fecha_inicio',
         ]);
 
-        $fecha = $request->fecha;
+        $reservas = $this->reservaService->obtenerReservasCalendario(
+            $restauranteId,
+            $validated['fecha_inicio'],
+            $validated['fecha_fin']
+        );
 
-        // Obtener mesas del restaurante
-        $mesas = Mesa::where('restaurante_id', $restaurante_id)->get();
-
-        $calendario = [];
-
-        foreach ($mesas as $mesa) {
-
-            $reservas = Reservas::where('mesa_id', $mesa->id)
-                ->where('fecha', $fecha)
-                ->where('estado', '!=', 'cancelada')
-                ->orderBy('hora', 'asc')
-                ->get();
-
-            $calendario[] = [
-                'mesa_id' => $mesa->id,
-                'numero' => $mesa->numero,
-                'capacidad' => $mesa->capacidad,
-                'reservas' => $reservas
+        $eventos = $reservas->map(function ($reserva) {
+            return [
+                'id' => $reserva->id,
+                'title' => $reserva->cliente ? $reserva->cliente->name : 'Reserva',
+                'start' => $reserva->fecha . 'T' . (is_string($reserva->hora) ? $reserva->hora : ($reserva->hora ? $reserva->hora->format('H:i') : '')),
+                'end' => $reserva->hora_fin
+                    ? $reserva->fecha . 'T' . (is_string($reserva->hora_fin) ? $reserva->hora_fin : ($reserva->hora_fin ? $reserva->hora_fin->format('H:i') : ''))
+                    : null,
+                'extendedProps' => [
+                    'estado' => $reserva->estado,
+                    'mesa' => $reserva->mesa ? 'Mesa ' . $reserva->mesa->numero : null,
+                    'personas' => $reserva->cantidad_personas,
+                    'cliente_email' => $reserva->cliente ? $reserva->cliente->email : null,
+                    'cliente_telefono' => $reserva->cliente ? $reserva->cliente->telefono : null,
+                    'notas' => $reserva->notas,
+                    'duracion' => $reserva->duracion,
+                ],
+                'backgroundColor' => $this->getColorByEstado($reserva->estado),
+                'borderColor' => $this->getColorByEstado($reserva->estado),
             ];
-        }
+        });
 
         return response()->json([
-            'fecha' => $fecha,
-            'restaurante_id' => $restaurante_id,
-            'mesas' => $calendario
+            'restaurante_id' => $restauranteId,
+            'fecha_inicio' => $validated['fecha_inicio'],
+            'fecha_fin' => $validated['fecha_fin'],
+            'eventos' => $eventos,
         ]);
     }
 
-    public function dashboardRestaurante($restaurante_id)
+    public function dashboardRestaurante($restauranteId)
     {
-        $fechaHoy = date('Y-m-d');
+        $fechaInicio = request()->input('fecha_inicio');
+        $fechaFin = request()->input('fecha_fin');
 
-        // Total mesas
-        $totalMesas = Mesa::where('restaurante_id', $restaurante_id)->count();
+        $analytics = $this->reservaService->getAnalyticsRestaurante(
+            $restauranteId,
+            $fechaInicio,
+            $fechaFin
+        );
 
-        // Reservas del día
-        $reservasHoy = Reservas::where('restaurante_id', $restaurante_id)
-            ->where('fecha', $fechaHoy)
-            ->where('estado', '!=', 'cancelada')
-            ->count();
-
-        // Mesas ocupadas hoy
-        $mesasOcupadas = Reservas::where('restaurante_id', $restaurante_id)
-            ->where('fecha', $fechaHoy)
-            ->where('estado', '!=', 'cancelada')
-            ->distinct('mesa_id')
-            ->count('mesa_id');
-
-        // Mesas libres
-        $mesasLibres = $totalMesas - $mesasOcupadas;
-
-        // Porcentaje ocupación
-        $ocupacion = 0;
-
-        if ($totalMesas > 0) {
-            $ocupacion = ($mesasOcupadas / $totalMesas) * 100;
-        }
-
-        return response()->json([
-            'restaurante_id' => $restaurante_id,
-            'fecha' => $fechaHoy,
-            'total_mesas' => $totalMesas,
-            'mesas_ocupadas' => $mesasOcupadas,
-            'mesas_libres' => $mesasLibres,
-            'reservas_hoy' => $reservasHoy,
-            'ocupacion_porcentaje' => round($ocupacion, 2)
-        ]);
+        return response()->json($analytics);
     }
 
     public function misReservas(Request $request)
     {
-        $request->validate([
-            'cliente_id' => 'required|exists:usuarios,id'
-        ]);
+        $user = $request->user();
 
-        $reservas = Reservas::with(['mesa', 'restaurante'])
-            ->where('cliente_id', $request->cliente_id)
-            ->orderBy('fecha', 'desc')
+        $query = Reservas::with(['mesa', 'restaurante'])
+            ->where('cliente_id', $user->id);
+
+        if ($request->has('estado')) {
+            $query->where('estado', $request->estado);
+        }
+
+        if ($request->has('futuras') && $request->futuras === 'true') {
+            $query->where('fecha', '>=', now()->toDateString())
+                  ->whereNotIn('estado', ['cancelada', 'no_show']);
+        }
+
+        $reservas = $query->orderBy('fecha', 'desc')
+            ->orderBy('hora', 'asc')
             ->get();
 
         return response()->json($reservas);
@@ -327,20 +301,63 @@ class ReservaController extends Controller
 
     public function cancelar($id)
     {
-        $reserva = Reservas::findOrFail($id);
-
-        if ($reserva->estado === 'cancelada') {
+        try {
+            $reserva = $this->reservaService->cancelarReserva($id);
             return response()->json([
-                'message' => 'La reserva ya está cancelada'
+                'message' => 'Reserva cancelada correctamente',
+                'reserva' => $reserva
+            ]);
+        } catch (\Exception $e) {
+            return response()->json([
+                'message' => $e->getMessage()
             ], 400);
         }
+    }
 
-        $reserva->estado = 'cancelada';
-        $reserva->save();
+    public function cambiarEstado(Request $request, $id)
+    {
+        $validated = $request->validate([
+            'estado' => 'required|in:pendiente,confirmada,completada,cancelada,no_show',
+        ]);
+
+        $reserva = Reservas::findOrFail($id);
+
+        switch ($validated['estado']) {
+            case 'completada':
+                $reserva = $this->reservaService->completarReserva($id);
+                break;
+            case 'no_show':
+                $reserva = $this->reservaService->marcarNoShow($id);
+                break;
+            case 'confirmada':
+                $reserva->estado = 'confirmada';
+                $reserva->save();
+                break;
+            case 'pendiente':
+                $reserva->estado = 'pendiente';
+                $reserva->save();
+                break;
+            default:
+                return response()->json(['message' => 'Estado no válido'], 400);
+        }
+
+        $reserva->load(['cliente', 'mesa', 'restaurante']);
 
         return response()->json([
-            'message' => 'Reserva cancelada correctamente',
+            'message' => 'Estado actualizado',
             'reserva' => $reserva
         ]);
+    }
+
+    private function getColorByEstado($estado)
+    {
+        return match ($estado) {
+            'pendiente' => '#f59e0b',
+            'confirmada' => '#10b981',
+            'completada' => '#6366f1',
+            'cancelada' => '#ef4444',
+            'no_show' => '#6b7280',
+            default => '#8b5cf6',
+        };
     }
 }

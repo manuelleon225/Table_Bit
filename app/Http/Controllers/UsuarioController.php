@@ -4,46 +4,59 @@ namespace App\Http\Controllers;
 
 use App\Models\Usuario;
 use Illuminate\Http\Request;
+use Illuminate\Http\JsonResponse;
+use Illuminate\Support\Facades\Hash;
 
 class UsuarioController extends Controller
 {
-    /**
-     * Display a listing of the resource.
-     */
-    public function index()
+    public function me(Request $request): JsonResponse
+    {
+        $user = $request->user()->load('restaurante');
+        return response()->json($user);
+    }
+
+    public function updateMe(Request $request): JsonResponse
+    {
+        $user = $request->user();
+
+        $validated = $request->validate([
+            'name'    => 'sometimes|string|max:255',
+            'email'   => 'sometimes|email|unique:usuarios,email,' . $user->id,
+            'password' => 'sometimes|min:6|confirmed',
+        ]);
+
+        if (isset($validated['password'])) {
+            $validated['password'] = Hash::make($validated['password']);
+        }
+
+        $user->update($validated);
+        $user->refresh();
+
+        return response()->json([
+            'message' => 'Perfil actualizado',
+            'user'    => $user
+        ]);
+    }
+
+    public function index(): JsonResponse
     {
         $users = Usuario::where('estado', 'activo')->get();
-
         return response()->json($users);
     }
 
-    /**
-     * Show the form for creating a new resource.
-     */
-    public function create()
+    public function store(Request $request): JsonResponse
     {
-        //
-    }
-
-    /**
-     * Store a newly created resource in storage.
-     */
-    public function store(Request $request)
-    {
-        $request->validate([
-            'name' => 'required',
+        $validated = $request->validate([
+            'name' => 'required|string|max:255',
             'email' => 'required|email|unique:usuarios,email',
-            'password' => 'required',
-            'role' => 'required'
+            'password' => 'required|min:6',
+            'role' => 'required|in:admin,restaurante,cliente,admin_restaurante,superadmin',
         ]);
 
-        $user = Usuario::create([
-            'name' => $request->name,
-            'email' => $request->email,
-            'password' => bcrypt($request->password),
-            'role' => $request->role,
-            'estado' => 'activo'
-        ]);
+        $validated['password'] = Hash::make($validated['password']);
+        $validated['estado'] = 'activo';
+
+        $user = Usuario::create($validated);
 
         return response()->json([
             'message' => 'Usuario creado',
@@ -51,60 +64,39 @@ class UsuarioController extends Controller
         ], 201);
     }
 
-    /**
-     * Display the specified resource.
-     */
-    public function show($id)
+    public function show($id): JsonResponse
     {
         $user = Usuario::findOrFail($id);
-
         return response()->json($user);
     }
 
-    /**
-     * Show the form for editing the specified resource.
-     */
-    public function edit(string $id)
-    {
-        //
-    }
-
-/**
- * Update the specified resource in storage.
- */
-public function update(Request $request, $id)
-{
-    $user = Usuario::findOrFail($id);
-
-    $validated = $request->validate([
-        'name'   => 'sometimes|string|max:255',
-        'email'  => 'sometimes|email|unique:usuarios,email,' . $id,
-        'role'   => 'sometimes|in:admin,restaurante,cliente',
-        'estado' => 'sometimes|in:activo,inactivo',
-    ]);
-
-    //echo $request."-----".$id;
-
-    // Actualiza directamente usando el método nativo de Eloquent
-    // Esto usa $fillable automáticamente y solo guarda si hay cambios reales
-    $user->update($validated);
-
-    // Refrescamos para devolver datos actualizados
-    $user->refresh();
-
-    return response()->json([
-        'message' => 'Usuario actualizado',
-        'user'    => $user
-    ]);
-}
-
-    /**
-     * Remove the specified resource from storage.
-     */
-    public function destroy($id)
+    public function update(Request $request, $id): JsonResponse
     {
         $user = Usuario::findOrFail($id);
 
+        $validated = $request->validate([
+            'name'   => 'sometimes|string|max:255',
+            'email'  => 'sometimes|email|unique:usuarios,email,' . $id,
+            'role'   => 'sometimes|in:admin,restaurante,cliente,admin_restaurante,superadmin',
+            'estado' => 'sometimes|in:activo,inactivo',
+        ]);
+
+        if (isset($validated['password'])) {
+            $validated['password'] = Hash::make($validated['password']);
+        }
+
+        $user->update($validated);
+        $user->refresh();
+
+        return response()->json([
+            'message' => 'Usuario actualizado',
+            'user'    => $user
+        ]);
+    }
+
+    public function destroy($id): JsonResponse
+    {
+        $user = Usuario::findOrFail($id);
         $user->estado = 'inactivo';
         $user->save();
 

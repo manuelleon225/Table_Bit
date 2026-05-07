@@ -4,48 +4,42 @@ namespace App\Http\Controllers;
 
 use App\Models\Reservas;
 use App\Models\Restaurante;
-use App\Models\User;
 use Illuminate\Http\Request;
+use Illuminate\Http\JsonResponse;
 
 class RestauranteController extends Controller
 {
-    /**
-     * Display a listing of the resource.
-     */
-    public function index()
+    public function index(): JsonResponse
     {
-        $restaurantes = Restaurante::where('estado', 'activo')->get();
+        $restaurantes = Restaurante::activos()
+            ->with(['imagenes'])
+            ->get();
 
         return response()->json($restaurantes);
     }
 
-    /**
-     * Show the form for creating a new resource.
-     */
-    public function create()
+    public function store(Request $request): JsonResponse
     {
-        //
-    }
-
-    /**
-     * Store a newly created resource in storage.
-     */
-    public function store(Request $request)
-    {
-        $request->validate([
+        $validated = $request->validate([
             'user_id' => 'required|exists:usuarios,id',
-            'nombre' => 'required',
-            'direccion' => 'required',
-            'telefono' => 'nullable'
+            'nombre' => 'required|string|max:255',
+            'direccion' => 'required|string|max:255',
+            'telefono' => 'nullable|string|max:50',
+            'descripcion' => 'nullable|string|max:1000',
+            'ciudad' => 'nullable|string|max:100',
+            'tipo_comida' => 'nullable|string|max:100',
+            'horario_apertura' => 'nullable|string|max:5',
+            'horario_cierre' => 'nullable|string|max:5',
+            'capacidad_total' => 'nullable|integer|min:1',
+            'imagen' => 'nullable|string|max:500',
+            'portada' => 'nullable|string|max:500',
         ]);
 
-        $restaurante = Restaurante::create([
-            'user_id' => $request->user_id,
-            'nombre' => $request->nombre,
-            'direccion' => $request->direccion,
-            'telefono' => $request->telefono,
-            'estado' => 'activo'
-        ]);
+        $validated['estado'] = 'activo';
+
+        $restaurante = Restaurante::create($validated);
+
+        $restaurante->load(['horarios']);
 
         return response()->json([
             'message' => 'Restaurante creado',
@@ -53,32 +47,45 @@ class RestauranteController extends Controller
         ], 201);
     }
 
-    /**
-     * Display the specified resource.
-     */
-    public function show($id)
+    public function show($id): JsonResponse
     {
-        $restaurante = Restaurante::with(['mesas', 'reservas'])->findOrFail($id);
+        $restaurante = Restaurante::with(['mesas', 'imagenes', 'horarios'])
+            ->withAvg('resenas', 'rating')
+            ->withCount('resenas')
+            ->findOrFail($id);
 
-        return response()->json($restaurante);
+        $rating = $restaurante->resenas()->avg('rating') ?? 0;
+        $totalResenas = $restaurante->resenas()->count();
+
+        return response()->json([
+            'restaurante' => $restaurante,
+            'rating_promedio' => round($rating, 1),
+            'total_resenas' => $totalResenas,
+            'abierto_ahora' => $restaurante->estaAbiertoAhora(),
+        ]);
     }
 
-    /**
-     * Show the form for editing the specified resource.
-     */
-    public function edit(string $id)
-    {
-        //
-    }
-
-    /**
-     * Update the specified resource in storage.
-     */
-    public function update(Request $request, $id)
+    public function update(Request $request, $id): JsonResponse
     {
         $restaurante = Restaurante::findOrFail($id);
 
-        $restaurante->update($request->all());
+        $validated = $request->validate([
+            'nombre' => 'sometimes|string|max:255',
+            'direccion' => 'sometimes|string|max:255',
+            'telefono' => 'nullable|string|max:50',
+            'estado' => 'sometimes|in:activo,inactivo',
+            'descripcion' => 'nullable|string|max:1000',
+            'ciudad' => 'nullable|string|max:100',
+            'tipo_comida' => 'nullable|string|max:100',
+            'horario_apertura' => 'nullable|string|max:5',
+            'horario_cierre' => 'nullable|string|max:5',
+            'capacidad_total' => 'nullable|integer|min:1',
+            'imagen' => 'nullable|string|max:500',
+            'portada' => 'nullable|string|max:500',
+        ]);
+
+        $restaurante->update($validated);
+        $restaurante->refresh();
 
         return response()->json([
             'message' => 'Restaurante actualizado',
@@ -86,13 +93,9 @@ class RestauranteController extends Controller
         ]);
     }
 
-    /**
-     * Remove the specified resource from storage.
-     */
-    public function destroy($id)
+    public function destroy($id): JsonResponse
     {
         $restaurante = Restaurante::findOrFail($id);
-
         $restaurante->estado = 'inactivo';
         $restaurante->save();
 
@@ -101,42 +104,90 @@ class RestauranteController extends Controller
         ]);
     }
 
-    public function buscar(Request $request)
+    public function buscar(Request $request): JsonResponse
     {
+        $query = Restaurante::activos()
+            ->with(['imagenes'])
+            ->withAvg('resenas', 'rating')
+            ->withCount('resenas');
 
-        $query = Restaurante::query();
-
-        if ($request->nombre) {
+        if ($request->filled('nombre')) {
             $query->where('nombre', 'like', '%' . $request->nombre . '%');
         }
 
-        if ($request->ciudad) {
-            $query->where('ciudad', 'like', '%' . $request->ciudad . '%');
+        if ($request->filled('ciudad')) {
+            $query->where('ciudad', 'like', '%' . $request->ciudad . '%')
+                  ->orWhere('direccion', 'like', '%' . $request->ciudad . '%');
         }
 
-        if ($request->tipo_comida) {
+        if ($request->filled('tipo_comida')) {
             $query->where('tipo_comida', 'like', '%' . $request->tipo_comida . '%');
         }
 
-        $restaurantes = $query->where('estado', 'activo')->get();
+        if ($request->filled('min_capacidad')) {
+            $query->where('capacidad_total', '>=', $request->min_capacidad);
+        }
+
+        if ($request->filled('min_rating')) {
+            $query->havingRaw('AVG((SELECT AVG(rating) FROM resenas WHERE resenas.restaurante_id = restaurantes.id)) >= ?', [$request->min_rating]);
+        }
+
+        if ($request->filled('ordenar')) {
+            switch ($request->ordenar) {
+                case 'rating':
+                    $query->orderByDesc('resenas_avg_rating');
+                    break;
+                case 'nombre':
+                    $query->orderBy('nombre', 'asc');
+                    break;
+                case 'capacidad':
+                    $query->orderByDesc('capacidad_total');
+                    break;
+                default:
+                    $query->orderBy('nombre', 'asc');
+            }
+        } else {
+            $query->orderBy('nombre', 'asc');
+        }
+
+        $restaurantes = $query->paginate($request->per_page ?? 20);
 
         return response()->json($restaurantes);
     }
 
-    public function showPublic($id)
+    public function showPublic($id): JsonResponse
     {
-        $restaurante = Restaurante::with(['mesas'])->findOrFail($id);
+        $restaurante = Restaurante::with(['mesas.activas', 'imagenes', 'horarios'])
+            ->findOrFail($id);
 
-        $fechaHoy = date('Y-m-d');
+        $rating = $restaurante->resenas()->avg('rating') ?? 0;
+        $totalResenas = $restaurante->resenas()->count();
 
-        $reservas = Reservas::where('restaurante_id', $id)
-            ->where('fecha', $fechaHoy)
-            ->where('estado', '!=', 'cancelada')
+        $resenasRecientes = $restaurante->resenas()
+            ->with('cliente')
+            ->orderBy('created_at', 'desc')
+            ->limit(5)
             ->get();
 
         return response()->json([
             'restaurante' => $restaurante,
-            'reservas_hoy' => $reservas
+            'rating_promedio' => round($rating, 1),
+            'total_resenas' => $totalResenas,
+            'resenas_recientes' => $resenasRecientes,
+            'abierto_ahora' => $restaurante->estaAbiertoAhora(),
         ]);
+    }
+
+    public function misRestaurantes(Request $request): JsonResponse
+    {
+        $user = $request->user();
+
+        $restaurantes = Restaurante::where('user_id', $user->id)
+            ->with(['mesas', 'imagenes'])
+            ->withAvg('resenas', 'rating')
+            ->withCount('resenas')
+            ->get();
+
+        return response()->json($restaurantes);
     }
 }
